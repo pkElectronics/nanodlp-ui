@@ -1113,21 +1113,19 @@ function title_update(title){
 var last_frame_key='';
 
 function image_display(path, layer_id, blackout) {
-	if (last_frame_key != layer_id) {
-		last_frame_key = layer_id;
+	var frame_key=String(path)+':'+String(layer_id);
+	if (last_frame_key != frame_key) {
+		last_frame_key = frame_key;
 		var frame_src = `${BASE_URL}/static/plates/${path}/${layer_id}.png?${Math.floor(Date.now() / 1000)}`;
 		var preview_src = `${BASE_URL}/plate/preview/${path}/${layer_id}`;
 		if ($("#image_wrapper div").html() == '') {
-			const layerDetailsElem = $(".layer_details");
-			const ratio = layerDetailsElem.data("ratio");
-			const layerDetailsWidth = 100 * ratio
-			const layerDetailsHeight = 100;
-			const aspectRatioStyle = `style="width: ${layerDetailsWidth}%; height: ${layerDetailsHeight}%;" `;
-			const imgElem = `<img src="${frame_src}" class="two" ${aspectRatioStyle} loading=lazy>`;
+			const imgElem = `<img src="${frame_src}" class="two" loading="lazy">`;
 			$("#image_wrapper div").html(imgElem);
+			preview_status_image_resize();
 
 			$.get(BASE_URL + '/static/plates/' + path + '/3d.png', function () {
 				$("#image_wrapper div").html($("#image_wrapper div").html() + '<img src="' + preview_src + '" class="three" loading=lazy>');
+				preview_status_image_resize();
 			}).fail(function () {
 				$("#image_wrapper #change-preview").remove();
 				$("#image_wrapper").addClass("toggle");
@@ -1136,10 +1134,11 @@ function image_display(path, layer_id, blackout) {
 			return;
 		}
 		if ($("#image_wrapper").hasClass("toggle")) {
-			$(".two").attr("src", frame_src);
+			$("#image_wrapper .two").attr("src", frame_src);
 		} else {
-			$(".three").attr("src", preview_src);
+			$("#image_wrapper .three").attr("src", preview_src);
 		}
+		preview_status_image_resize();
 		//if (blackout) blackout = '<img src="/static/plates/' + path + '/' +layer_id+'.png_blackout.png?" id="blackout_overlay" class="two">';	else blackout = '';
 	}
 }
@@ -1193,6 +1192,181 @@ function tooltip_display(selector,timeout){
 }
 
 var TERMINAL_AUTOSCROLL_KEY='terminal-autoscroll';
+var TERMINAL_FILTERS_KEY='terminal-display-filters';
+var terminal_display_filters={m105:true,fan:true,voc:true};
+var terminal_raw_html=null;
+
+function terminal_filters_load(){
+	var saved=null;
+	try { saved=JSON.parse(localStorage.getItem(TERMINAL_FILTERS_KEY)); } catch(e) {}
+	['m105','fan','voc'].forEach(function(key){
+		terminal_display_filters[key]=saved && typeof saved[key]=='boolean' ? saved[key] : true;
+	});
+}
+
+function terminal_filters_paint(){
+	$('.c3d-terminal-filters [data-terminal-filter]').each(function(){
+		var on=terminal_display_filters[this.getAttribute('data-terminal-filter')];
+		$(this).toggleClass('is-on',on).toggleClass('is-off',!on);
+		// Name the next action. Keep both strings in the template so the
+		// existing translation pass can translate each one before toggling.
+		$(this).find('[data-terminal-action="show"]').toggleClass('hide',!on);
+		$(this).find('[data-terminal-action="hide"]').toggleClass('hide',on);
+	});
+}
+
+function terminal_filter_category(text){
+	// Match complete, routine readings only. Never infer a response's owner
+	// from its position after M105, or hide acknowledgements/errors by keyword.
+	var line=text.trim().replace(/^(?:echo:|Send:|Recv:|\/\/)\s*/i,'');
+	if (/^(?:N\d+\s+)?M105(?:\s+T\d+)?(?:\s*\*\d+)?$/i.test(line)) return 'm105';
+	var number='[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+	var positive='\\+?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+	if (new RegExp('^(?:UVLed|UV|Case|MCU|PTC|Aux|AEGIS)FanRPM\\s+'+positive+'$','i').test(line)) return 'fan';
+	if (new RegExp('^VOC(?:INLET|OUTLET):\\s*'+positive+'$','i').test(line)) return 'voc';
+	// Athena's M105 uses named sensors; conventional T/B reports are also
+	// supported. Requiring complete actual/target pairs preserves other data.
+	var temperature='(?:T\\d*|B\\d*|CHAMBER|HOST|MCU|PTC|RESIN|UVLED|VAT):\\s*'+number+'\\s*/\\s*'+number;
+	var power='(?:@|B@|@\\d+):\\s*'+positive;
+	if (new RegExp('^(?:ok\\s+)?'+temperature+'(?:\\s+(?:'+temperature+'|'+power+'))*$','i').test(line)) return 'm105';
+	return null;
+}
+
+function terminal_should_hide(text,filters){
+	var lines=text.split(/\r?\n/).map(function(line){return line.trim();}).filter(function(line){return line!='';});
+	return lines.length>0 && lines.every(function(line){
+		var category=terminal_filter_category(line);
+		return category!==null && filters[category]===true;
+	});
+}
+
+var terminal_header_suffix_pattern=null;
+function terminal_strip_leading_header(fragment){
+	if (!terminal_header_suffix_pattern) {
+		var suffixes=[];
+		// The buffer may cut at ANY byte of NanoDLP's known row header, not
+		// just the clock or <b> tag. Zeroes stand for timestamp digits.
+		['<div><b>00:00:00</b><br>','<div><b>00:00:00</b><br/>','<div><b>00:00:00</b><br />'].forEach(function(header){
+			for (var cut=1;cut<header.length;cut++) suffixes.push(header.slice(cut));
+		});
+		suffixes.sort(function(a,b){return b.length-a.length;});
+		terminal_header_suffix_pattern=new RegExp('^(?:'+suffixes.join('|').replace(/0/g,'\\d')+')','i');
+	}
+	return fragment.replace(terminal_header_suffix_pattern,'');
+}
+
+var terminal_tail_patterns=null;
+function terminal_is_telemetry_tail(line){
+	if (!terminal_tail_patterns) {
+		var number='[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+		var positive='\\+?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+		function suffixes(labels){
+			var parts=[];
+			labels.forEach(function(label){
+				for (var cut=1;cut<label.length;cut++) parts.push(label.slice(cut));
+			});
+			return parts.sort(function(a,b){return b.length-a.length;});
+		}
+		terminal_tail_patterns={
+			numbers:new RegExp(number,'g'),
+			scalar:new RegExp('^'+positive+'$'),
+			wrappers:suffixes(['echo:','Send:','Recv:','//']),
+			fan:new RegExp('^(?:'+suffixes(['UVLedFanRPM','UVFanRPM','CaseFanRPM','MCUFanRPM','PTCFanRPM','AuxFanRPM','AEGISFanRPM']).join('|')+')\\s+'+positive+'$','i'),
+			voc:new RegExp('^(?:'+suffixes(['VOCINLET:','VOCOUTLET:']).join('|')+')\\s*'+positive+'$','i'),
+			label:new RegExp('^(?:'+suffixes(['CHAMBER:','HOST:','MCU:','PTC:','RESIN:','UVLED:','VAT:','T:','B:']).join('|')+')(.+)$','i'),
+			target:new RegExp('^/\\s*('+positive+')(.*)$'),
+			field:new RegExp('^'+positive+'\\s+((?:T\\d*|B\\d*|CHAMBER|HOST|MCU|PTC|RESIN|UVLED|VAT):.+)$','i')
+		};
+	}
+	var patterns=terminal_tail_patterns;
+	// A lost label is ambiguous. Only the all-hidden orphan path calls this
+	// helper; retain negative sentinels, non-finite values and unknown words.
+	var values=line.match(patterns.numbers) || [];
+	if (!values.length || values.some(function(value){return !Number.isFinite(Number(value)) || Number(value)<0;})) return false;
+	if (patterns.wrappers.some(function(wrapper){
+		return line.toLowerCase().indexOf(wrapper.toLowerCase())===0 && terminal_filter_category(line.slice(wrapper.length).trim())!==null;
+	})) return true;
+	if (patterns.fan.test(line) || patterns.voc.test(line) || patterns.scalar.test(line)) return true;
+	var label=patterns.label.exec(line);
+	if (label && terminal_filter_category('T:'+label[1])==='m105') return true;
+	if (terminal_filter_category('T:'+line)==='m105') return true;
+	var target=patterns.target.exec(line);
+	if (target && terminal_filter_category('T:0 /'+target[1]+target[2])==='m105') return true;
+	var field=patterns.field.exec(line);
+	return !!field && terminal_filter_category(field[1])==='m105';
+}
+
+function terminal_filter_leading_html(html){
+	if (!terminal_display_filters.m105 && !terminal_display_filters.fan && !terminal_display_filters.voc) return html;
+	// NanoDLP's rolling buffer can start inside its oldest record, including
+	// its timestamp. Handle that one orphan before the HTML parser discards
+	// the unmatched closing tags. Never infer a category from the next row.
+	var closing=/<\/div\s*>/i.exec(html);
+	var opening=/<div(?:\s[^>]*)?>/i.exec(html);
+	// If the cut is within the closing tag itself, it has no remaining
+	// record body. Remove only an exact tag suffix before the next full row.
+	var prefix=opening ? html.slice(0,opening.index).trim().toLowerCase() : '';
+	if (prefix && '</div>'.slice(-prefix.length)===prefix) return html.slice(opening.index);
+	if (!closing || (opening && opening.index<closing.index)) return html;
+	var fragment=html.slice(0,closing.index).trim();
+	// This normalization is only for classification. If any remaining text
+	// is a command, diagnostic or unknown reading, retain the original bytes.
+	var body=terminal_strip_leading_header(fragment);
+	var payloadClipped=body===fragment;
+	var allHidden=terminal_display_filters.m105 && terminal_display_filters.fan && terminal_display_filters.voc;
+	fragment=body.replace(/<br\s*\/?>/gi,'\n');
+	var lines=fragment.split(/\r?\n/).map(function(line){return line.trim();}).filter(function(line){return line!='';});
+	var hidden=lines.length>0 && lines.every(function(line,index){
+		var category=terminal_filter_category(line);
+		if (category===null && index===0 && payloadClipped) {
+			// A clipped temperature value is identifiable only when followed by
+			// complete known temperature fields. Bare numbers stay visible.
+			var number='[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+			var suffix=new RegExp('^'+number+'\\s*/\\s*'+number+'\\s+(.+)$').exec(line);
+			if (suffix && /^(?:T\d*|B\d*|CHAMBER|HOST|MCU|PTC|RESIN|UVLED|VAT):/i.test(suffix[1]) && terminal_filter_category(suffix[1])==='m105') category='m105';
+			// Without a surviving header, the cut can also be inside a sensor
+			// name, protocol prefix or value. Omit only known telemetry suffixes
+			// when ALL categories are hidden. Never guess which visible category
+			// owns an ambiguous tail, or apply this rule to a complete payload.
+			if (category===null && allHidden && terminal_is_telemetry_tail(line)) return true;
+		}
+		return category!==null && terminal_display_filters[category]===true;
+	});
+	return hidden ? html.slice(closing.index+closing[0].length) : html;
+}
+
+function terminal_filter_html(html){
+	if (!terminal_display_filters.m105 && !terminal_display_filters.fan && !terminal_display_filters.voc) return html;
+	// /term-io is an already-received display snapshot. Work on a detached
+	// copy, retaining the original snapshot so filters are reversible locally.
+	var output=document.createElement('div');
+	output.innerHTML=terminal_filter_leading_html(html);
+	Array.prototype.slice.call(output.childNodes).forEach(function(record){
+		if (record.nodeType!==1 || record.tagName!=='DIV') return;
+		var probe=record.cloneNode(true);
+		var stamp=probe.firstElementChild;
+		if (stamp && stamp.tagName==='B' && /^\d{2}:\d{2}:\d{2}$/.test(stamp.textContent.trim())) {
+			probe.removeChild(stamp);
+		}
+		Array.prototype.slice.call(probe.querySelectorAll('br')).forEach(function(br){
+			br.parentNode.replaceChild(document.createTextNode('\n'),br);
+		});
+		// Keep a mixed record if any line is not recognized telemetry. This
+		// preserves warnings, failed readings, commands and truncated records.
+		if (terminal_should_hide(probe.textContent,terminal_display_filters)) output.removeChild(record);
+	});
+	return output.innerHTML;
+}
+
+function terminal_render(){
+	var el=$('#terminal')[0];
+	if (!el || terminal_raw_html===null) return;
+	var stick=terminal_autoscroll_pref() && terminal_at_bottom(el);
+	var html=terminal_filter_html(terminal_raw_html);
+	if (el.innerHTML===html) return;
+	$(el).html(html);
+	if (stick) el.scrollTop=el.scrollHeight;
+}
 
 function terminal_autoscroll_pref(){
 	var saved=null;
@@ -1235,6 +1409,16 @@ function terminal_init(){
 		}
 	});
 	terminal_autoscroll_paint();
+	terminal_filters_load();
+	terminal_filters_paint();
+	$('.c3d-terminal-filters [data-terminal-filter]').on('click',function(){
+		var key=this.getAttribute('data-terminal-filter');
+		if (!Object.prototype.hasOwnProperty.call(terminal_display_filters,key)) return;
+		terminal_display_filters[key]=!terminal_display_filters[key];
+		try { localStorage.setItem(TERMINAL_FILTERS_KEY,JSON.stringify(terminal_display_filters)); } catch(e) {}
+		terminal_filters_paint();
+		terminal_render();
+	});
 	terminal_fetch();
 	setInterval(function(){terminal_fetch();}, 1000);
 }
@@ -1243,11 +1427,9 @@ function terminal_fetch(){
 	var el=$('#terminal')[0];
 	if (!el) return;
 	$.get("/term-io").done(function(data){
-		if (data=="") return;
-		if (data==$("#terminal").html()) return;
-		var stick=terminal_autoscroll_pref() && terminal_at_bottom(el);
-		$("#terminal").html(data);
-		if (stick) el.scrollTop=el.scrollHeight;
+		if (typeof data!=='string' || data===terminal_raw_html) return;
+		terminal_raw_html=data;
+		terminal_render();
 	});
 }
 
@@ -1432,7 +1614,11 @@ var serviceModeTogglePending = false;
 
 function toggleServiceMode() {
 	if (serviceModeTogglePending) return;
+	// Ask before the mode request: its completion reloads the editor, and a
+	// canceled unload must not leave the server and displayed mode out of sync.
+	if (window.c3dResinEditorGuard && !window.c3dResinEditorGuard.confirmLeave()) return;
 	serviceModeTogglePending = true;
+	$("#serviceModeConfirm").prop("disabled", true);
 	$.ajax({
 		url: "/printer/view/toggle",
 		type: "GET",
@@ -1450,7 +1636,6 @@ $(document).on("click", "#serviceModeEntry", function (e) {
 
 $(document).on("click", "#serviceModeConfirm", function (e) {
 	e.preventDefault();
-	$(this).prop("disabled", true);
 	toggleServiceMode();
 });
 
